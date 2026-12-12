@@ -68,7 +68,6 @@ get video, no sound.
 
 ## Limitations
 
-- Public rooms only, no login. Private or offline rooms just show no streams.
 - Only `chaturbate.com/<room>` links are recognized.
 - Streamlink's proxy, header and certificate options don't apply to the video downloads. curl uses its own proxy
   settings (e.g. `https_proxy`), WinHTTP the Windows proxy settings.
