@@ -30,14 +30,19 @@ Streamlink session: requests to hosts ending in `.mmcdn.com` go over HTTP/2 with
 
 ### HTTP/2 backend
 
-The plugin picks the backend once at start and logs it at `info` level as `HTTP/2 via curl` or `HTTP/2 via WinHTTP`:
+The plugin picks the backend once per Streamlink session and logs it at `info` level as `HTTP/2 via curl` or `HTTP/2 via WinHTTP`:
 
 1. **curl** on the `PATH`, if `curl -V` lists `HTTP2`. This is the normal path on Linux (including WSL) and macOS.
    curl is called with `--http2 -A ""`, so no user agent is sent.
 2. **WinHTTP** on Windows, if no curl with HTTP/2 was found. WinHTTP is part of Windows and is called through
    Python's `ctypes`; the session is opened without an agent string, so it sends no user agent. The `curl.exe`
-   that ships with Windows has no HTTP/2 support, so on a stock Windows this backend is used.
-3. Otherwise the plugin stops with `Needs curl with HTTP/2 support on the PATH`.
+   that ships with Windows has no HTTP/2 support, so on a stock Windows this backend is used. If WinHTTP does
+   not accept its HTTP/2 option, the backend is not used (it would fall back to HTTP/1.1).
+3. Otherwise the plugin stops with `Needs curl with HTTP/2 support on the PATH` (on Windows followed by
+   `or WinHTTP with HTTP/2 support`). The reason is in the debug log (`--loglevel debug`).
+
+If a CDN request fails (curl error or timeout, WinHTTP error), Streamlink gets status `502` and no data; partial
+responses are never passed on.
 
 Note: on Windows a curl with HTTP/2 on the `PATH` takes precedence over WinHTTP. That combination has not been
 tested.
@@ -92,7 +97,8 @@ ffmpeg Streamlink only offers video-only streams (seen on macOS: `1080p31`, vide
 - Only URLs of the form `https://chaturbate.com/<room>` (with or without `www.`) are matched.
 - For CDN requests, Streamlink's HTTP options do not apply: custom headers, `--http-proxy` and TLS verification
   settings are ignored. curl uses its own environment (for example `https_proxy`), WinHTTP the system proxy
-  settings.
+  settings. Only the timeouts (`--http-timeout`, `--stream-segment-timeout`) are passed on; with curl the
+  timeout limits the whole transfer.
 - Each CDN response is read completely into memory before it is passed on. With curl, one process is started per
   request.
 - The chunklists are LL-HLS. Streamlink plays the full segments; partial segments (`EXT-X-PART`) are not used.

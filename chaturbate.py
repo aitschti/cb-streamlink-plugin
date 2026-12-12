@@ -1,17 +1,19 @@
 """Streamlink plugin for Chaturbate.
 
-The CDN (*.mmcdn.com) only serves HTTP/2 or HTTP/3 clients without a user agent; HTTP/1.1 gets 403
-for playlists and segments. Streamlink's HTTP client (requests) only speaks HTTP/1.1, so this plugin
-mounts a transport adapter that fetches *.mmcdn.com URLs over HTTP/2. Everything else goes through
-Streamlink's normal adapter.
+As measured on 2026-12-12, the CDN (*.mmcdn.com) answers HTTP/1.1 requests for playlists and segments
+with 403, while HTTP/2 requests without a user agent get 200. Which user agents pass depended on the
+client and changed during the day. Streamlink's HTTP client (requests) only speaks HTTP/1.1, so this
+plugin mounts a transport adapter that fetches *.mmcdn.com URLs over HTTP/2 without a user agent.
+Everything else goes through Streamlink's normal adapter.
 
-HTTP/2 backend, picked once at start:
+HTTP/2 backend, picked once per Streamlink session:
   1. curl with HTTP/2 support on the PATH (macOS, most Linux distributions)
   2. on Windows: WinHTTP, part of Windows (the curl that ships with Windows has no HTTP/2)
 
 Usage: streamlink https://chaturbate.com/<room> best
 """
 import logging
+import math
 import os
 import re
 import shutil
@@ -47,6 +49,12 @@ def _parse_head(text):
     return (int(m.group(1)) if m else 0), headers
 
 
+def _failed(backend, url, detail):
+    """Result of a failed request: no status, no body (partial bodies are never passed on)."""
+    log.debug(f"{backend} request failed for {urlsplit(url).path}: {detail}")
+    return 0, CaseInsensitiveDict(), b""
+
+
 class CurlFetcher:
     """HTTP/2 over curl, without a user agent."""
     name = "curl"
@@ -65,6 +73,9 @@ class CurlFetcher:
             return None
         return cls(curl) if "HTTP2" in info else None
 
+    def close(self):
+        pass
+
     def fetch(self, method, url, timeout):
         fd_h, head_path = tempfile.mkstemp(prefix="cb-h-")
         fd_b, body_path = tempfile.mkstemp(prefix="cb-b-")
@@ -72,10 +83,16 @@ class CurlFetcher:
         os.close(fd_b)
         try:
             cmd = [self.curl, "-s", "--http2", "-A", "", "-D", head_path, "-o", body_path,
-                   "--max-time", str(int(timeout))]
+                   "--max-time", str(max(1, math.ceil(timeout)))]
             if method == "HEAD":
                 cmd.append("-I")
-            subprocess.run(cmd + [url], capture_output=True, timeout=timeout + 5)
+            try:
+                proc = subprocess.run(cmd + [url], capture_output=True, timeout=timeout + 5)
+            except (OSError, subprocess.SubprocessError) as err:
+                return _failed(self.name, url, err)
+            if proc.returncode:
+                # Timeout or connection error: the body may be incomplete. HTTP errors still exit with 0.
+                return _failed(self.name, url, f"exit code {proc.returncode}")
             with open(head_path, "rb") as f:
                 code, headers = _parse_head(f.read().decode("iso-8859-1"))
             with open(body_path, "rb") as f:
@@ -118,7 +135,11 @@ class WinHttpFetcher:
         if not self.session:
             raise OSError(f"WinHttpOpen failed ({ctypes.get_last_error()})")
         flag = wt.DWORD(self._FLAG_HTTP2)
-        w.WinHttpSetOption(self.session, self._ENABLE_HTTP_PROTOCOL, ctypes.byref(flag), ctypes.sizeof(flag))
+        if not w.WinHttpSetOption(self.session, self._ENABLE_HTTP_PROTOCOL, ctypes.byref(flag), ctypes.sizeof(flag)):
+            # Without this option WinHTTP would fall back to HTTP/1.1, which the CDN rejects
+            err = ctypes.get_last_error()
+            self.close()
+            raise OSError(f"WinHTTP does not accept the HTTP/2 option ({err})")
 
     @classmethod
     def find(cls):
@@ -126,8 +147,14 @@ class WinHttpFetcher:
             return None
         try:
             return cls()
-        except OSError:
+        except OSError as err:
+            log.debug(f"WinHTTP not usable: {err}")
             return None
+
+    def close(self):
+        if self.session:
+            self.w.WinHttpCloseHandle(self.session)
+            self.session = None
 
     def fetch(self, method, url, timeout):
         ct, wt, w = self.ct, self.wt, self.w
@@ -137,12 +164,11 @@ class WinHttpFetcher:
         req = w.WinHttpOpenRequest(conn, method, path, None, None, None, self._SECURE) if conn else None
         try:
             if not req:
-                return 0, CaseInsensitiveDict(), b""
+                return _failed(self.name, url, f"error {ct.get_last_error()}")
             ms = int(timeout * 1000)
             w.WinHttpSetTimeouts(req, ms, ms, ms, ms)
             if not w.WinHttpSendRequest(req, None, 0, None, 0, 0, None) or not w.WinHttpReceiveResponse(req, None):
-                log.debug(f"WinHTTP error {ct.get_last_error()} for {p.path}")
-                return 0, CaseInsensitiveDict(), b""
+                return _failed(self.name, url, f"error {ct.get_last_error()}")
             size = wt.DWORD(0)
             w.WinHttpQueryHeaders(req, self._Q_RAW, None, None, ct.byref(size), None)
             buf = ct.create_unicode_buffer(size.value // 2 + 1)
@@ -151,12 +177,14 @@ class WinHttpFetcher:
             body = bytearray()
             while method != "HEAD":
                 avail = wt.DWORD()
-                if not w.WinHttpQueryDataAvailable(req, ct.byref(avail)) or not avail.value:
+                if not w.WinHttpQueryDataAvailable(req, ct.byref(avail)):
+                    return _failed(self.name, url, f"error {ct.get_last_error()} while reading")
+                if not avail.value:
                     break
                 chunk = ct.create_string_buffer(avail.value)
                 read = wt.DWORD()
                 if not w.WinHttpReadData(req, chunk, avail.value, ct.byref(read)):
-                    break
+                    return _failed(self.name, url, f"error {ct.get_last_error()} while reading")
                 body += chunk.raw[:read.value]
             return code, headers, bytes(body)
         finally:
@@ -190,6 +218,7 @@ class HTTP2Adapter(BaseAdapter):
         return res
 
     def close(self):
+        self.fetcher.close()
         self.fallback.close()
 
 
@@ -197,23 +226,27 @@ class HTTP2Adapter(BaseAdapter):
 class Chaturbate(Plugin):
     def _get_streams(self):
         room = self.match.group("room")
+        http = self.session.http
 
-        fetcher = CurlFetcher.find() or WinHttpFetcher.find()
-        if not fetcher:
-            raise PluginError("Needs curl with HTTP/2 support on the PATH")
-        log.info(f"HTTP/2 via {fetcher.name}")
+        # Mount once per session: with --retry-streams this method runs again on the same session
+        if not isinstance(http.get_adapter("https://"), HTTP2Adapter):
+            fetcher = CurlFetcher.find() or WinHttpFetcher.find()
+            if not fetcher:
+                raise PluginError("Needs curl with HTTP/2 support on the PATH"
+                                  + (" or WinHTTP with HTTP/2 support" if sys.platform == "win32" else ""))
+            log.info(f"HTTP/2 via {fetcher.name}")
+            # Only *.mmcdn.com goes over HTTP/2; the room status call below still uses Streamlink's adapter
+            http.mount("https://", HTTP2Adapter(fetcher, http.get_adapter("https://")))
 
-        res = self.session.http.post(API_HLS, data={"room_slug": room, "bandwidth": "high"},
-                                     headers={"X-Requested-With": "XMLHttpRequest",
-                                              "Referer": f"https://chaturbate.com/{room}/"})
-        data = self.session.http.json(res)
+        res = http.post(API_HLS, data={"room_slug": room, "bandwidth": "high"},
+                        headers={"X-Requested-With": "XMLHttpRequest",
+                                 "Referer": f"https://chaturbate.com/{room}/"})
+        data = http.json(res)
         status = data.get("room_status", "")
         if status != "public" or not data.get("url"):
             log.info(f"Room not public (status: {status or 'unknown'})")
             return None
 
-        http = self.session.http
-        http.mount("https://", HTTP2Adapter(fetcher, http.get_adapter("https://")))
         # The token in this URL works for one request only: the master playlist is read once here
         return HLSStream.parse_variant_playlist(self.session, data["url"])
 
