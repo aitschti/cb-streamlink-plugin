@@ -83,8 +83,9 @@ ffmpeg Streamlink only offers video-only streams (seen on macOS: `1080p31`, vide
 
 ## Tested
 
-2026-12-12 with commit `2ba8680`, each a 20-second recording at 1080p with video and audio. Later changes to
-`chaturbate.py` have not been run yet.
+2026-12-12 with commit `2ba8680`, each a 20-second recording at 1080p with video and audio. The review fixes in
+commit `92a662a` were tested again on Windows only (WinHTTP, Streamlink 8.6.3, 20 s 1080p with video and audio);
+the curl path has not been run with them yet.
 
 | System | Streamlink | HTTP/2 backend |
 |---|---|---|
