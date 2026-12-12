@@ -19,8 +19,8 @@ plugin to break again at some point.
 
 ## How it works
 
-The plugin asks Chaturbate for the room's stream URL. If the room is online and public,
-it fetches the playlists and video segments over HTTP/2 and hands them to Streamlink.
+The plugin asks Chaturbate for the room's stream URL. If the room is online and public, it fetches the playlists
+and video segments over HTTP/2 and hands them to Streamlink.
 
 For HTTP/2 it uses whatever is available:
 
