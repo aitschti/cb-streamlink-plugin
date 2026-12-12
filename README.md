@@ -74,4 +74,3 @@ get video, no sound.
 - The stream is low-latency HLS, but Streamlink only uses the full segments, not the low-latency parts.
 - `--player-passthrough` has no effect. All Chaturbate streams come with separate audio, and Streamlink can't pass
   those through to the player, so it just plays them the normal way.
-- Not tried yet: a separately installed curl on Windows.
