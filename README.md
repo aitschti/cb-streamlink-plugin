@@ -62,7 +62,7 @@ get video, no sound.
 
 ## Tested with
 
-- Windows 11, Streamlink 8.6.3 (WinHTTP), recording and playback in MPC-HC
+- Windows 11, Streamlink 8.6.3 (WinHTTP), recording, playback in MPC-HC and `--player-external-http`
 - WSL with Debian 13, Streamlink 7.3.0 (curl)
 - macOS, Streamlink 8.6.3 from Homebrew (curl)
 
@@ -74,4 +74,4 @@ get video, no sound.
 - The stream is low-latency HLS, but Streamlink only uses the full segments, not the low-latency parts.
 - `--player-passthrough` has no effect. All Chaturbate streams come with separate audio, and Streamlink can't pass
   those through to the player, so it just plays them the normal way.
-- Not tried yet: `--player-external-http` on Windows, and a separately installed curl on Windows.
+- Not tried yet: a separately installed curl on Windows.
