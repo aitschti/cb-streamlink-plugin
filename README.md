@@ -41,8 +41,8 @@ The plugin picks the backend once per Streamlink session and logs it at `info` l
 3. Otherwise the plugin stops with `Needs curl with HTTP/2 support on the PATH` (on Windows followed by
    `or WinHTTP with HTTP/2 support`). The reason is in the debug log (`--loglevel debug`).
 
-If a CDN request fails (curl error or timeout, WinHTTP error), Streamlink gets status `502` and no data; partial
-responses are never passed on.
+If curl exits with an error (for example a timeout) or WinHTTP reports an error, Streamlink gets status `502` and
+no data, so an incomplete segment is not written.
 
 Note: on Windows a curl with HTTP/2 on the `PATH` takes precedence over WinHTTP. That combination has not been
 tested.
@@ -83,7 +83,8 @@ ffmpeg Streamlink only offers video-only streams (seen on macOS: `1080p31`, vide
 
 ## Tested
 
-2026-12-12, each a 20-second recording at 1080p with video and audio:
+2026-12-12 with commit `2ba8680`, each a 20-second recording at 1080p with video and audio. Later changes to
+`chaturbate.py` have not been run yet.
 
 | System | Streamlink | HTTP/2 backend |
 |---|---|---|
@@ -93,7 +94,8 @@ ffmpeg Streamlink only offers video-only streams (seen on macOS: `1080p31`, vide
 
 ## Known limitations
 
-- Public rooms only, no login. Private, hidden or password-protected rooms return no streams.
+- No login. Only rooms whose status is `public` give streams; for any other status the plugin logs it and
+  returns no streams.
 - Only URLs of the form `https://chaturbate.com/<room>` (with or without `www.`) are matched.
 - For CDN requests, Streamlink's HTTP options do not apply: custom headers, `--http-proxy` and TLS verification
   settings are ignored. curl uses its own environment (for example `https_proxy`), WinHTTP the system proxy
