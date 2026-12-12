@@ -72,5 +72,6 @@ get video, no sound.
 - Streamlink's proxy, header and certificate options don't apply to the video downloads. curl uses its own proxy
   settings (e.g. `https_proxy`), WinHTTP the Windows proxy settings.
 - The stream is low-latency HLS, but Streamlink only uses the full segments, not the low-latency parts.
-- Not tried yet: `--player-passthrough` and `--player-external-http` on Windows, and a separately installed curl on
-  Windows.
+- `--player-passthrough` has no effect. All Chaturbate streams come with separate audio, and Streamlink can't pass
+  those through to the player, so it just plays them the normal way.
+- Not tried yet: `--player-external-http` on Windows, and a separately installed curl on Windows.
