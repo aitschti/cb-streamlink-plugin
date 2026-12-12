@@ -1,110 +1,77 @@
 # Chaturbate plugin for Streamlink
 
-A single-file [Streamlink](https://streamlink.github.io/) plugin (`chaturbate.py`) that plays and records public
-Chaturbate rooms.
+A small [Streamlink](https://streamlink.github.io/) plugin for watching and recording public Chaturbate rooms.
+It's a single file, `chaturbate.py`, and needs nothing beyond Streamlink itself.
 
 ```
 streamlink https://chaturbate.com/<room> best
 ```
 
-## Why this plugin
+## Why?
 
-Since 11/12 December 2026 the Chaturbate CDN (`*.live.mmcdn.com`) rejects many clients. Measured on 2026-12-12:
+In December 2026 Chaturbate's video CDN started rejecting many clients with `403 Forbidden`. Plain HTTP/1.1 is
+always refused, but HTTP/2 without a user agent still gets through. Streamlink can only do HTTP/1.1, so it stopped
+working.
 
-- HTTP/1.1 gets `403` for the master playlist, the chunklists and the segments, with or without a user agent.
-- HTTP/2 without a `User-Agent` header gets `200`.
-- Whether a given user agent passes depended on the client and changed during the day. The CDN rules changed
-  several times within one day, so the plugin may stop working again.
-
-Streamlink's HTTP client (requests) only speaks HTTP/1.1. The plugin therefore mounts a transport adapter on the
-Streamlink session: requests to hosts ending in `.mmcdn.com` go over HTTP/2 without a user agent, everything else
-(the room status call to `chaturbate.com`) goes through Streamlink's normal adapter.
+This plugin works around that: everything that goes to the video CDN is fetched over HTTP/2 instead, everything
+else goes through Streamlink as usual. Chaturbate has changed these rules several times already, so expect the
+plugin to break again at some point.
 
 ## How it works
 
-1. `POST https://chaturbate.com/get_edge_hls_url_ajax/` with the room name, anonymous, over Streamlink's normal
-   connection. If the room is not public, the plugin logs the room status and returns no streams.
-2. The plugin reads the master playlist once (the token in its URL is valid for a single request) and hands the
-   variants to Streamlink's HLS stream.
-3. Chunklists and segments are fetched through the HTTP/2 backend.
+The plugin asks Chaturbate for the room's stream URL. If the room is online and public,
+it fetches the playlists and video segments over HTTP/2 and hands them to Streamlink.
 
-### HTTP/2 backend
+For HTTP/2 it uses whatever is available:
 
-The plugin picks the backend once per Streamlink session and logs it at `info` level as `HTTP/2 via curl` or `HTTP/2 via WinHTTP`:
+- **curl**, if it supports HTTP/2. That's usually the case on Linux, WSL and macOS.
+- **WinHTTP** on Windows. It's built into Windows, so there's nothing to install. (The `curl.exe` that comes with
+  Windows can't do HTTP/2.)
 
-1. **curl** on the `PATH`, if `curl -V` lists `HTTP2`. This is the normal path on Linux (including WSL) and macOS.
-   curl is called with `--http2 -A ""`, so no user agent is sent.
-2. **WinHTTP** on Windows, if no curl with HTTP/2 was found. WinHTTP is part of Windows and is called through
-   Python's `ctypes`; the session is opened without an agent string, so it sends no user agent. The `curl.exe`
-   that ships with Windows has no HTTP/2 support, so on a stock Windows this backend is used. If WinHTTP does
-   not accept its HTTP/2 option, the backend is not used (it would fall back to HTTP/1.1).
-3. Otherwise the plugin stops with `Needs curl with HTTP/2 support on the PATH` (on Windows followed by
-   `or WinHTTP with HTTP/2 support`). The reason is in the debug log (`--loglevel debug`).
-
-If curl exits with an error (for example a timeout) or WinHTTP reports an error, Streamlink gets status `502` and
-no data, so an incomplete segment is not written.
-
-Note: on Windows a curl with HTTP/2 on the `PATH` takes precedence over WinHTTP. That combination has not been
-tested.
-
-No extra Python packages are needed; the plugin only uses the Python standard library plus what Streamlink already
-ships (requests).
+With `--loglevel info` (the default) you'll see a line like `HTTP/2 via WinHTTP` telling you which one is used.
+If neither works, the plugin stops with an error; `--loglevel debug` shows why.
 
 ## Installation
 
-Copy `chaturbate.py` into Streamlink's sideload directory (paths from the Streamlink documentation):
+Copy `chaturbate.py` into Streamlink's plugin folder:
 
-| System | Directory |
+| System | Folder |
 |---|---|
 | Windows | `%APPDATA%\streamlink\plugins` |
-| Linux, BSD, WSL | `${XDG_DATA_HOME:-$HOME/.local/share}/streamlink/plugins` |
-| macOS | `$HOME/Library/Application Support/streamlink/plugins` |
+| Linux, WSL | `~/.local/share/streamlink/plugins` |
+| macOS | `~/Library/Application Support/streamlink/plugins` |
 
-Or load it from any directory:
+Or keep it anywhere you like and point Streamlink to it:
 
 ```
-streamlink --plugin-dir <directory-with-chaturbate.py> https://chaturbate.com/<room> best
+streamlink --plugin-dir <folder> https://chaturbate.com/<room> best
 ```
 
-A sideloaded plugin takes precedence over a built-in plugin with the same name. Streamlink 8.6.3 has no built-in
-Chaturbate plugin. To make sure no other plugin from the default directory is loaded (for example an older
-`chaturbate.py`), combine `--plugin-dir` with `--no-plugin-sideloading` (available since Streamlink 7.5.0).
+If you have an older Chaturbate plugin lying around in the plugin folder, add `--no-plugin-sideloading` so only the
+one from `--plugin-dir` is loaded.
 
 ### ffmpeg
 
-Chaturbate delivers video and audio as separate HLS renditions. Streamlink needs ffmpeg to mux them. Without
-ffmpeg Streamlink only offers video-only streams (seen on macOS: `1080p31`, video only).
+Chaturbate sends video and audio separately, and Streamlink needs ffmpeg to put them together. Without it you only
+get video, no sound.
 
-- Windows: the Streamlink installer includes ffmpeg.
-- Debian: the `streamlink` package recommends `ffmpeg`.
-- macOS (Homebrew): `streamlink` does not depend on `ffmpeg`; install it separately. When Streamlink is started
-  over SSH without a login shell, `/opt/homebrew/bin` may be missing from the `PATH`, and Streamlink does not find
-  ffmpeg.
+- **Windows:** the Streamlink installer already includes ffmpeg.
+- **Debian:** the Streamlink package pulls in ffmpeg by default.
+- **macOS (Homebrew):** install it yourself with `brew install ffmpeg`. If you run Streamlink over SSH, make sure
+  `/opt/homebrew/bin` is in your `PATH`, otherwise Streamlink won't find it.
 
-## Tested
+## Tested with
 
-2026-12-12 with commit `2ba8680`, each a 20-second recording at 1080p with video and audio. The review fixes in
-commit `92a662a` were tested again on Windows only (WinHTTP, Streamlink 8.6.3, 20 s 1080p with video and audio);
-the curl path has not been run with them yet.
+- Windows 11, Streamlink 8.6.3 (WinHTTP), recording and playback in MPC-HC
+- WSL with Debian 13, Streamlink 7.3.0 (curl)
+- macOS, Streamlink 8.6.3 from Homebrew (curl)
 
-| System | Streamlink | HTTP/2 backend |
-|---|---|---|
-| Windows | 8.6.3 | WinHTTP (playback in MPC-HC also checked) |
-| WSL, Debian 13 | 7.3.0 | curl 8.14.1 (OpenSSL 3.5) |
-| macOS, Homebrew | 8.6.3 | `/usr/bin/curl` 8.7.1, ffmpeg on the `PATH` |
+## Limitations
 
-## Known limitations
-
-- No login. Only rooms whose status is `public` give streams; for any other status the plugin logs it and
-  returns no streams.
-- Only URLs of the form `https://chaturbate.com/<room>` (with or without `www.`) are matched.
-- For CDN requests, Streamlink's HTTP options do not apply: custom headers, `--http-proxy` and TLS verification
-  settings are ignored. curl uses its own environment (for example `https_proxy`), WinHTTP the system proxy
-  settings. Only the timeouts (`--http-timeout`, `--stream-segment-timeout`) are passed on; with curl the
-  timeout limits the whole transfer.
-- Each CDN response is read completely into memory before it is passed on. With curl, one process is started per
-  request.
-- The chunklists are LL-HLS. Streamlink plays the full segments; partial segments (`EXT-X-PART`) are not used.
-- Not tested: `--player-passthrough` and `--player-external-http` natively on Windows (`--player-external-http`
-  was only tested from WSL with MPC-HC on Windows), and curl with HTTP/2 on Windows.
-- The CDN behaviour is not documented and has changed several times; the plugin may break without notice.
+- Public rooms only, no login. Private or offline rooms just show no streams.
+- Only `chaturbate.com/<room>` links are recognized.
+- Streamlink's proxy, header and certificate options don't apply to the video downloads. curl uses its own proxy
+  settings (e.g. `https_proxy`), WinHTTP the Windows proxy settings.
+- The stream is low-latency HLS, but Streamlink only uses the full segments, not the low-latency parts.
+- Not tried yet: `--player-passthrough` and `--player-external-http` on Windows, and a separately installed curl on
+  Windows.
