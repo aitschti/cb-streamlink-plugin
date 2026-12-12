@@ -1,81 +1,126 @@
 """Streamlink plugin for Chaturbate.
 
-The CDN only serves HTTP/2 or HTTP/3 clients without a browser user agent, Streamlink only speaks
-HTTP/1.1. The plugin therefore starts chaturbate-proxy.py (same folder), which fetches over HTTP/2
-with curl, and plays the stream through it.
+The CDN (*.mmcdn.com) only serves HTTP/2 or HTTP/3 clients without a user agent; HTTP/1.1 gets 403
+for playlists and segments. Streamlink's HTTP client (requests) only speaks HTTP/1.1, so this plugin
+mounts a transport adapter that fetches *.mmcdn.com URLs with curl over HTTP/2. Everything else
+goes through Streamlink's normal adapter.
+
+Needs a curl with HTTP/2 support on the PATH (macOS and most Linux distributions have one;
+the curl that ships with Windows does not).
 
 Usage: streamlink https://chaturbate.com/<room> best
-Option: --chaturbate-proxy-port (default 8091)
 """
 import logging
 import os
 import re
-import socket
+import shutil
 import subprocess
-import sys
-import time
+import tempfile
+from urllib.parse import urlsplit
 
-from streamlink.plugin import Plugin, pluginargument, pluginmatcher
+from requests import Response
+from requests.adapters import BaseAdapter
+from requests.structures import CaseInsensitiveDict
+
+from streamlink.exceptions import PluginError
+from streamlink.plugin import Plugin, pluginmatcher
 from streamlink.stream.hls import HLSStream
 
 log = logging.getLogger(__name__)
 
 API_HLS = "https://chaturbate.com/get_edge_hls_url_ajax/"
+CDN_SUFFIX = ".mmcdn.com"
+
+
+def _find_curl():
+    """Return the path of a curl that supports HTTP/2, or None."""
+    curl = shutil.which("curl")
+    if not curl:
+        return None
+    try:
+        info = subprocess.run([curl, "-V"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return curl if "HTTP2" in info else None
+
+
+class CurlHTTP2Adapter(BaseAdapter):
+    """Fetch CDN URLs with curl over HTTP/2 and without a user agent, pass the rest on."""
+
+    def __init__(self, curl, fallback):
+        super().__init__()
+        self.curl = curl
+        self.fallback = fallback
+
+    def send(self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None):
+        host = urlsplit(request.url).hostname or ""
+        if not host.endswith(CDN_SUFFIX):
+            return self.fallback.send(request, stream=stream, timeout=timeout, verify=verify, cert=cert, proxies=proxies)
+
+        if isinstance(timeout, tuple):
+            timeout = sum(t for t in timeout if t)
+        fd_h, head_path = tempfile.mkstemp(prefix="cb-h-")
+        fd_b, body_path = tempfile.mkstemp(prefix="cb-b-")
+        os.close(fd_h)
+        os.close(fd_b)
+        try:
+            cmd = [self.curl, "-s", "--http2", "-A", "", "-D", head_path, "-o", body_path,
+                   "--max-time", str(int(timeout or 20))]
+            if request.method == "HEAD":
+                cmd.append("-I")
+            subprocess.run(cmd + [request.url], capture_output=True, timeout=(timeout or 20) + 5)
+            with open(head_path, "rb") as f:
+                head = f.read().decode("iso-8859-1")
+            with open(body_path, "rb") as f:
+                body = f.read()
+        finally:
+            os.remove(head_path)
+            os.remove(body_path)
+
+        res = Response()
+        res.request = request
+        res.url = request.url
+        res.headers = CaseInsensitiveDict()
+        # Use the last header block (curl writes one per response, redirects included)
+        block = [b for b in head.replace("\r\n", "\n").split("\n\n") if b.strip()]
+        lines = block[-1].split("\n") if block else []
+        m = re.match(r"HTTP/\S+\s+(\d+)", lines[0]) if lines else None
+        res.status_code = int(m.group(1)) if m else 502
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                res.headers[k.strip()] = v.strip()
+        res.reason = "" if m else "curl failed"
+        res._content = body
+        res._content_consumed = True
+        return res
+
+    def close(self):
+        self.fallback.close()
 
 
 @pluginmatcher(re.compile(r"https?://(?:www\.)?chaturbate\.com/(?P<room>[\w-]+)/?(?:[?#].*)?$"))
-@pluginargument("proxy-port", type=int, default=8091, metavar="PORT",
-                help="Port of the local proxy (default: 8091)")
 class Chaturbate(Plugin):
-    _proxy = None
-
-    def _port_open(self, port):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.settimeout(1)
-            return s.connect_ex(("127.0.0.1", port)) == 0
-
-    def _start_proxy(self, port):
-        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "chaturbate-proxy.py")
-        if not os.path.exists(script):
-            log.error(f"Proxy not found: {script}")
-            return False
-        log.info(f"Starting proxy on 127.0.0.1:{port}")
-        # Streamlink's own Python: no extra packages needed, the proxy uses the standard library and curl
-        self._proxy = subprocess.Popen([sys.executable or "python", script, "--port", str(port)],
-                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        for _ in range(20):
-            if self._port_open(port):
-                return True
-            time.sleep(0.25)
-        log.error("Proxy did not start")
-        return False
-
-    def __del__(self):
-        if self._proxy and self._proxy.poll() is None:
-            log.info("Stopping proxy")
-            self._proxy.terminate()
-            try:
-                self._proxy.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self._proxy.kill()
-
     def _get_streams(self):
         room = self.match.group("room")
-        port = self.options.get("proxy-port")
 
-        # Room status first, for a clear message. The URL itself is fetched again by the proxy,
-        # because its token works only once.
+        curl = _find_curl()
+        if not curl:
+            raise PluginError("Needs curl with HTTP/2 support on the PATH")
+
         res = self.session.http.post(API_HLS, data={"room_slug": room, "bandwidth": "high"},
                                      headers={"X-Requested-With": "XMLHttpRequest",
                                               "Referer": f"https://chaturbate.com/{room}/"})
-        status = self.session.http.json(res).get("room_status", "")
-        if status != "public":
+        data = self.session.http.json(res)
+        status = data.get("room_status", "")
+        if status != "public" or not data.get("url"):
             log.info(f"Room not public (status: {status or 'unknown'})")
             return None
 
-        if not self._port_open(port) and not self._start_proxy(port):
-            return None
-        return HLSStream.parse_variant_playlist(self.session, f"http://127.0.0.1:{port}/room/{room}/master.m3u8")
+        http = self.session.http
+        http.mount("https://", CurlHTTP2Adapter(curl, http.get_adapter("https://")))
+        # The token in this URL works for one request only: the master playlist is read once here
+        return HLSStream.parse_variant_playlist(self.session, data["url"])
 
 
 __plugin__ = Chaturbate
